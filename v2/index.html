@@ -660,7 +660,7 @@ function gotoIdx(i){
 
   const rec = answerOf(b, it);
   if(rec){ showReveal(rec, it); mountChat(rec, it);
-    renderDefaultSlot(rec, it, b.id + '/' + it.id);
+    renderDefaultSlot(rec, it, b.id + '/' + it.id, b.source === 'zotero');
     renderCoachSlot(rec, it); return; }
 
   $('#reveal').classList.add('hidden');
@@ -768,7 +768,7 @@ function submitAnswer(){
   mountChat(rec, it);
   $('#coachbox').classList.remove('hidden');
   $('#coachbox').innerHTML = '<div class="bt">评价与建议</div><div class="ln" style="color:#6b7785">生成中…</div>';
-  renderDefaultSlot(rec, it, key);
+  renderDefaultSlot(rec, it, key, b.source === 'zotero');
   loadCoach(rec, it)
     .then(() => { if(curKey() === key) renderCoachSlot(rec, it); })
     .catch(e => {
@@ -1174,6 +1174,12 @@ const DEF_SYS = '你是科研写作教练。给你同一子领域的若干篇摘
  + '规则：不要编造摘要里没有的内容；只输出JSON，不要代码块：\n'
  + '{"local_default":"","textbook":"","same":true,"divergence":"","fit":""}';
 
+const DEF_SYS_TEXTBOOK = '你是科研写作教练。给你一篇文章的标题和摘要，以及用户写的一句"这个领域的默认答案"。\n'
+ + '任务：\n'
+ + '1. textbook：凭你的训练知识，说出该领域通行的默认说法，一句话，不超过40字；不确定就写"不确定"。\n'
+ + '2. fit：用户写的那句与它相比，缺了什么或多说了什么，一句话，不超过40字。\n'
+ + '规则：只依据给定材料判断 fit，不要编造摘要里没有的内容；只输出JSON：{"textbook":"","fit":""}';
+
 function pickSimilar(it, pool, n){
   const toks = s => new Set(String(s||'').toLowerCase().match(/[a-z]{4,}/g) || []);
   const mine = toks(it.title);
@@ -1187,7 +1193,15 @@ function pickSimilar(it, pool, n){
   }).sort((a,b)=>b.sc-a.sc).slice(0, n).map(o=>o.x);
 }
 
-async function buildDefaultReview(rec, it){
+async function buildDefaultReview(rec, it, isZotero){
+  if(!isZotero){
+    // PubMed 来源：库里没有这篇文章所在领域的语料，只给教科书版本
+    const out = await chatJSON(DEF_SYS_TEXTBOOK,
+      `标题：${it.title}\n摘要：${(it.abstract||'').slice(0,1500)}\n用户写的默认答案：${rec.default_answer || '（未填写）'}`);
+    out.sources = [];
+    out.n = 0;
+    return out;
+  }
   const bank = await bankGet();
   const items = ((bank && bank.items) || []).filter(x => x.key !== it.key && x.abstract);
   const cols = it.collections || [];
@@ -1219,10 +1233,11 @@ function ensureDefBox(){
 function defaultHTML(r, rec){
   let h = '<div class="bt">领域默认</div>';
   h += `<div class="ln"><b>你写的：</b>${escapeHTML(rec.default_answer || '（未填）')}</div>`;
-  h += `<div class="ln"><b>库内${r.n}篇归纳：</b>${escapeHTML(r.local_default || '—')}</div>`;
-  if(r.same){
+  if(r.n > 0) h += `<div class="ln"><b>库内${r.n}篇归纳：</b>${escapeHTML(r.local_default || '—')}</div>`;
+  else h += `<div class="ln" style="color:#6b7785">本文来自 PubMed，未用你库里的文章归纳</div>`;
+  if(r.n > 0 && r.same){
     h += `<div class="ln" style="color:#6b7785">教科书版本：一致</div>`;
-  }else{
+  }else if(r.textbook){
     h += `<div class="ln"><b>教科书版本：</b>${escapeHTML(r.textbook || '—')}</div>`;
     if(r.divergence) h += `<div class="ln" style="color:#b45309">${escapeHTML(r.divergence)}</div>`;
   }
@@ -1231,7 +1246,7 @@ function defaultHTML(r, rec){
   return h;
 }
 
-async function renderDefaultSlot(rec, it, key){
+async function renderDefaultSlot(rec, it, key, isZotero){
   const box = ensureDefBox();
   if(!rec.default_answer){
     box.innerHTML = '<div class="bt">领域默认</div><div class="ln" style="color:#6b7785">'
@@ -1239,10 +1254,12 @@ async function renderDefaultSlot(rec, it, key){
     return;
   }
   S.defaults = S.defaults || {};
-  if(S.defaults[key]){ box.innerHTML = defaultHTML(S.defaults[key], rec); return; }
+  const cached = S.defaults[key];
+  // PubMed 文章若命中过旧缓存（曾错误地用库内归纳），忽略并重算
+  if(cached && (isZotero || cached.n === 0)){ box.innerHTML = defaultHTML(cached, rec); return; }
   box.innerHTML = '<div class="bt">领域默认</div><div class="ln" style="color:#6b7785">正在用你库里的同领域文章归纳…</div>';
   try{
-    const r = await buildDefaultReview(rec, it);
+    const r = await buildDefaultReview(rec, it, isZotero);
     S.defaults[key] = r; persist();
     if(curKey() === key) box.innerHTML = defaultHTML(r, rec);
   }catch(e){
