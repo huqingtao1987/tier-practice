@@ -132,6 +132,7 @@ footer{text-align:center;font-size:12px;color:var(--mute);padding:18px 12px}
   <div id="qcard" class="card hidden">
     <div class="qmeta" id="qidx"></div>
     <h2 id="qtitle"></h2>
+    <div class="qmeta hidden" id="qyear" style="margin-bottom:4px"></div>
     <div class="abs" id="qabs"></div>
 
     <div class="lab">文章类型（可选）</div>
@@ -252,6 +253,14 @@ const okRec = a => { const p = Number(a.pred_tier), c = Number(a.actual_tier);
 const BAD_TYPES = new Set(['Review','Comment','Editorial','News','Letter','Case Reports',
   'Published Erratum','Preprint','Retraction of Publication','Retracted Publication']);
 const MIN_ABSTRACT = 600;
+const YEAR_MIN = 1900, YEAR_MAX = 2100;
+function yearOf(x){
+  const v = parseInt((x && x.year) || '', 10);
+  return (Number.isFinite(v) && v >= YEAR_MIN && v <= YEAR_MAX) ? v : 0;
+}
+const ERA_RULE = '若材料给出发表年份：判断创新性与「领域默认答案」时，必须以该年之前的领域共识为基准，'
+ + '不能用今天的默认倒推——一篇旧文在当年可能是突破，今天已是常识。'
+ + '若你无法可靠区分年代，必须明说，不要默认套用当前共识。';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ========== Zotero题库（IndexedDB，避免 localStorage 5MB 上限） ========== */
@@ -387,7 +396,15 @@ async function efetch(ids){
     const jEl = art.querySelector('Journal > ISOAbbreviation') || art.querySelector('Journal > Title');
     const iso = jEl ? jEl.textContent.trim() : '';
     const types = [...art.querySelectorAll('PublicationType')].map(e => e.textContent.trim());
-    out.push({pmid, title, abstract: abs, iso, types});
+    const adEl = art.querySelector('Article > ArticleDate > Year');
+    const pdEl = art.querySelector('Journal > JournalIssue > PubDate > Year');
+    const mdEl = art.querySelector('Journal > JournalIssue > PubDate > MedlineDate');
+    let year = (adEl && adEl.textContent.trim()) || (pdEl && pdEl.textContent.trim()) || '';
+    if(!year && mdEl){
+      const m = String(mdEl.textContent || '').match(/\b(19|20)\d{2}\b/);
+      if(m) year = m[0];
+    }
+    out.push({pmid, title, abstract: abs, iso, types, year});
   });
   return out;
 }
@@ -542,7 +559,7 @@ async function generate(){
     const j = byIso[(r.iso || '').toLowerCase()];
     if(!j) continue;
     cands.push({pmid:r.pmid, title:r.title, abstract:r.abstract, iso:j.ta,
-      journal_name:j.name, tier:j.tier, ring:j.ring});
+      journal_name:j.name, tier:j.tier, ring:j.ring, year:r.year || ''});
   }
   if(!cands.length){ log('取到的论文都被过滤掉了（综述、短摘要等）。加大回溯天数再试。'); return; }
 
@@ -553,7 +570,8 @@ async function generate(){
   const batch = {id, created: now.toISOString().slice(0,10), mode: 'tier', source: 'pubmed',
     items: picked.map((p, i) => ({
       id: 'P' + String(i + 1).padStart(2,'0'), pmid: p.pmid, title: p.title,
-      abstract: p.abstract, journal_name: p.journal_name, ring: p.ring, tier: p.tier
+      abstract: p.abstract, journal_name: p.journal_name, ring: p.ring, tier: p.tier,
+      year: p.year || ''
     }))};
   S.batches.unshift(batch);
   S.last = id;
@@ -597,6 +615,9 @@ async function migrateBatches(){
       if(!it.collections && it.key && map[it.key] && map[it.key].collections){
         it.collections = map[it.key].collections; changed = true;
       }
+      if(!it.year && it.key && map[it.key] && map[it.key].year){
+        it.year = map[it.key].year; changed = true;
+      }
     });
   });
   S.answers.forEach(a => {
@@ -606,7 +627,21 @@ async function migrateBatches(){
       a.journal = a.journal || map[a.key].journal;
       changed = true;
     }
+    if(!a.year && a.key && map[a.key] && map[a.key].year){
+      a.year = map[a.key].year; changed = true;
+    }
   });
+  // 保留旧对话：把 coachKey 版本号统一迁到当前版本，避免对话失联
+  if(S.chat){
+    Object.keys(S.chat).forEach(k => {
+      const m = k.match(/^(.*)\/v\d+$/);
+      if(m && k !== m[1] + '/v7'){
+        if(!S.chat[m[1] + '/v7']) S.chat[m[1] + '/v7'] = S.chat[k];
+        delete S.chat[k];
+        changed = true;
+      }
+    });
+  }
   if(changed) persist();
 }
 
@@ -643,6 +678,7 @@ function gotoIdx(i){
   $('#next').disabled = idx === b.items.length - 1;
 
   const it = b.items[idx];
+  setYearLine(it);
   const oldDef = $('#defbox'); if(oldDef) oldDef.remove();
   $('#qcard').classList.remove('claimmode');
   $('#tierBlock').classList.remove('hidden');
@@ -676,6 +712,13 @@ function gotoIdx(i){
   $('#extra').value = '';
   $('#extra').placeholder = '选上面的一个问题再写，一句话即可';
   renderTiers(); renderTypes(); renderQSel(); renderKnobs(); refreshSubmit();
+}
+
+function setYearLine(it){
+  const el = $('#qyear'); if(!el) return;
+  const y = yearOf(it);
+  el.textContent = y ? (y + ' 年') : '';
+  el.classList.toggle('hidden', !y);
 }
 
 function renderTiers(){
@@ -760,7 +803,8 @@ function submitAnswer(){
     q_kind: Q.qkind || '',
     q_label: Q.qkind ? qkOf(Q.qkind).hint : '',
     extra_answer: $('#extra').value.trim(),
-    collections: it.collections || []
+    collections: it.collections || [],
+    year: it.year || ''
   };
   S.answers.push(rec); persist();
   const key = b.id + '/' + it.id;
@@ -784,7 +828,8 @@ function showReveal(rec, it){
   if(!okRec(rec)){
     $('#verdict').className = 'verdict';
     $('#verdict').textContent = '旧版记录，没有档位判断';
-    $('#revj').textContent = `实际：${it.journal_name || '—'}（${TNAME[it.tier] || it.tier || '—'}）`;
+    $('#revj').textContent = `实际发表：${it.journal_name || '—'}（${TNAME[it.tier] || it.tier || '—'}）`
+      + (yearOf(it) ? ` · ${yearOf(it)}` : '');
     $('#coachbox').classList.add('hidden');
     $('#coachbox').innerHTML = '';
     return;
@@ -795,7 +840,8 @@ function showReveal(rec, it){
   if(d < 0){ cls = 'over'; txt = `高估 ${-d} 档`; }
   $('#verdict').className = 'verdict ' + cls;
   $('#verdict').textContent = `${txt}（你判 ${TNAME[rec.pred_tier]||rec.pred_tier}）`;
-  $('#revj').textContent = `实际：${it.journal_name}（${TNAME[it.tier]||it.tier} · ${it.ring}）`;
+  $('#revj').textContent = `实际发表：${it.journal_name}（${TNAME[it.tier]||it.tier}）`
+    + (yearOf(it) ? ` · ${yearOf(it)}` : '');
   $('#coachbox').classList.add('hidden');
   $('#coachbox').innerHTML = '';
 }
@@ -985,14 +1031,14 @@ function clamp(v, lo, hi, dflt){
 }
 function s(x, n){ return String(x == null ? '' : x).slice(0, n); }
 
-function coachKey(rec){ return rec.batch + '/' + rec.id + '/v6'; }
+function coachKey(rec){ return rec.batch + '/' + rec.id + '/v7'; }
 
 function coachPrompt(rec, it){
   const d = dl(rec);
   return `标题：${it.title}
 摘要：${it.abstract}
 （用户作答时看不到期刊名，只有上面这些）
-实际期刊：${it.journal_name}（${TNAME[it.tier]||it.tier}）
+实际期刊：${it.journal_name}（${TNAME[it.tier]||it.tier}）${(yearOf(it)||yearOf(rec)) ? `\n发表年份：${yearOf(it)||yearOf(rec)}` : ''}
 本文类型：${isReview(it) ? '综述（无原始数据）' : '研究论文'}
 用户判断的档位：${TNAME[rec.pred_tier]||rec.pred_tier}（${d>0?'低估':d<0?'高估':'命中'}${Math.abs(d)}档）
 用户三轴：创新性${rec.novelty||'未填'}、重要性${rec.importance||'未填'}、证据强度${rec.evidence||'未填'}
@@ -1009,7 +1055,9 @@ ${QKINDS.map((k,i) => `${i+1}. ${k.label}——${k.hint}`).join('\n')}`;
 async function loadCoach(rec, it){
   const k = coachKey(rec);
   if(S.coach[k]) return S.coach[k];
-  const out = await chatJSON(COACH_SYS, coachPrompt(rec, it));
+  const hasYear = !!(yearOf(it) || yearOf(rec));
+  const out = await chatJSON(hasYear ? (COACH_SYS + '\n' + ERA_RULE) : COACH_SYS,
+                             coachPrompt(rec, it));
   const f = {
     v: 2,
     type_call: s(out.type_call, 200),
@@ -1091,15 +1139,17 @@ async function chatMulti(messages){
 
 function chatContext(rec, it){
   const f = S.coach[coachKey(rec)] || {};
+  const cy = yearOf(it) || yearOf(rec);
   const L = [`标题：${it.title}`, '', `摘要：${it.abstract}`, '',
     '（用户作答时看不到期刊名，只有上面这些）',
     `实际发表：${it.journal_name}（${TNAME[it.tier] || it.tier}）`,
+    ...(cy ? [`发表年份：${cy}`] : []),
     `用户判断：${TNAME[rec.pred_tier] || rec.pred_tier}（${rec.delta === 0 ? '命中' : '有偏差'}）`];
   if(rec.basis) L.push(`用户的依据：${rec.basis}`);
   if(rec.claim_type) L.push(`用户的主张类型：${rec.claim_type}`);
   if(f.std_claim) L.push('', `此前的标准判断：${f.std_claim}（类型：${f.std_type || ''}）`,
     `档位理由：${f.why_tier || ''}`);
-  return CHAT_SYS + '\n\n' + L.join('\n');
+  return (cy ? (CHAT_SYS + '\n' + ERA_RULE) : CHAT_SYS) + '\n\n' + L.join('\n');
 }
 
 function mountChat(rec, it){
@@ -1202,12 +1252,17 @@ function pickSimilar(it, pool, n){
 }
 
 async function buildDefaultReview(rec, it, isZotero){
+  const ty = yearOf(it) || yearOf(rec);   // 目标文章年份
   if(!isZotero){
     // PubMed 来源：库里没有这篇文章所在领域的语料，只给教科书版本
-    const out = await chatJSON(DEF_SYS_TEXTBOOK,
-      `标题：${it.title}\n摘要：${(it.abstract||'').slice(0,1500)}\n用户写的默认答案：${rec.default_answer || '（未填写）'}`);
+    const msg = `标题：${it.title}\n摘要：${(it.abstract||'').slice(0,1500)}`
+      + (ty ? `\n发表年份：${ty}` : '')
+      + `\n用户写的默认答案：${rec.default_answer || '（未填写）'}`;
+    const out = await chatJSON(ty ? (DEF_SYS_TEXTBOOK + '\n' + ERA_RULE) : DEF_SYS_TEXTBOOK, msg);
     out.sources = [];
     out.n = 0;
+    out.year_target = ty;
+    out.year_truncated = false;
     return out;
   }
   const bank = await bankGet();
@@ -1215,13 +1270,29 @@ async function buildDefaultReview(rec, it, isZotero){
   const cols = it.collections || [];
   let pool = cols.length ? items.filter(x => (x.collections||[]).some(c => cols.includes(c))) : [];
   if(pool.length < 5) pool = items;
+
+  // 按发表年份截断：只用目标年之前的文章，避免用未来知识倒推
+  let yearTruncated = false;
+  if(ty){
+    const early = pool.filter(x => { const y = yearOf(x); return y && y < ty; });
+    if(early.length >= 5){ pool = early; yearTruncated = true; }
+  }
+
   const picked = pickSimilar(it, pool, 8);
   if(!picked.length) throw new Error('题库里没有可比对的文章');
   const corpus = picked.map((x,i)=>`[${i+1}] ${x.title}\n${(x.abstract||'').slice(0,700)}`).join('\n\n');
-  const out = await chatJSON(DEF_SYS,
-    `用户写的默认答案：${rec.default_answer || '（未填写）'}\n\n同一子领域的 ${picked.length} 篇摘要：\n\n${corpus}`);
+  const note = !ty ? ''
+    : yearTruncated
+      ? `这 ${picked.length} 篇均发表于 ${ty} 年之前。`
+      : `早于 ${ty} 年的可比摘要不足 5 篇，本次未按年份截断语料；归纳时仍以 ${ty} 年之前的领域共识为准。`;
+  const out = await chatJSON(ty ? (DEF_SYS + '\n' + ERA_RULE) : DEF_SYS,
+    `用户写的默认答案：${rec.default_answer || '（未填写）'}\n`
+    + (ty ? `目标文章发表年份：${ty}\n` : '')
+    + `${note}\n\n同一子领域的 ${picked.length} 篇摘要：\n\n${corpus}`);
   out.sources = picked.map(x => x.title);
   out.n = picked.length;
+  out.year_target = ty;
+  out.year_truncated = yearTruncated;
   return out;
 }
 
@@ -1242,6 +1313,11 @@ function defaultHTML(r, rec){
   let h = '<div class="bt">领域默认</div>';
   h += `<div class="ln"><b>你写的：</b>${escapeHTML(rec.default_answer || '（未填）')}</div>`;
   if(r.n > 0) h += `<div class="ln"><b>库内${r.n}篇归纳：</b>${escapeHTML(r.local_default || '—')}</div>`;
+  if(r.n > 0 && r.year_target){
+    h += r.year_truncated
+      ? `<div class="note" style="margin-top:2px">语料限定为 ${r.year_target} 年之前发表的 ${r.n} 篇</div>`
+      : `<div class="note" style="margin-top:2px;color:#b45309">早于 ${r.year_target} 年的可比摘要不足 5 篇，本次未按年份截断语料</div>`;
+  }
   else h += `<div class="ln" style="color:#6b7785">本文来自 PubMed，未用你库里的文章归纳</div>`;
   if(r.n > 0 && r.same){
     h += `<div class="ln" style="color:#6b7785">教科书版本：一致</div>`;
@@ -1262,13 +1338,14 @@ async function renderDefaultSlot(rec, it, key, isZotero){
     return;
   }
   S.defaults = S.defaults || {};
-  const cached = S.defaults[key];
+  const cacheKey = key + '/v2';
+  const cached = S.defaults[cacheKey];
   // PubMed 文章若命中过旧缓存（曾错误地用库内归纳），忽略并重算
   if(cached && (isZotero || cached.n === 0)){ box.innerHTML = defaultHTML(cached, rec); return; }
   box.innerHTML = '<div class="bt">领域默认</div><div class="ln" style="color:#6b7785">正在用你库里的同领域文章归纳…</div>';
   try{
     const r = await buildDefaultReview(rec, it, isZotero);
-    S.defaults[key] = r; persist();
+    S.defaults[cacheKey] = r; persist();
     if(curKey() === key) box.innerHTML = defaultHTML(r, rec);
   }catch(e){
     if(curKey() === key)
@@ -1328,7 +1405,7 @@ function renderHistory(){
         ev.stopPropagation();
         btn.disabled = true; btn.textContent = '生成中…';
         const it = {title: a.title, abstract: a.abstract, pmid: a.pmid,
-          journal_name: a.journal, tier: a.actual_tier, ring: a.ring};
+          journal_name: a.journal, tier: a.actual_tier, ring: a.ring, year: a.year || ''};
         try{ await loadCoach(a, it); paint(); }
         catch(e){ btn.disabled = false; btn.textContent = '生成'; btn.insertAdjacentText('afterend', ' 失败：' + (e.message || e)); }
       };
